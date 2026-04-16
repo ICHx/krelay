@@ -9,12 +9,20 @@ rules:
   - pods
   - pods/portforward
   verbs:
-  # create the krelay-server pod and forward local port to it
-  - create
   # watch the krelay-server pod
   - watch
-  # clean the krelay-server pod
+  - get
+- apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  # create and clean the krelay-server job
+  - create
   - delete
+  # watch for job progress
+  - watch
+  - get
 
 # The following permissions is only requried if you want to forward the local port to the respective objects.
 - apiGroups:

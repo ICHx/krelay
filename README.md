@@ -146,6 +146,11 @@ kubectl relay --patch '{"metadata":{"namespace":"kube-public"},"spec":{"nodeSele
 
 `krelay` will install an agent(named `krelay-server`) to the kubernetes cluster, and the agent will forward the traffic to the target ip/hostname.
 
+> [!NOTE]
+> Cleanup behavior: `krelay-server` now runs under a Kubernetes `Job` and exits after an idle timeout.
+> After it exits, Kubernetes TTL-after-finished cleanup removes the Job and pod automatically.
+> The current cleanup guarantee is TCP-focused.
+
 If the target is an object in the cluster, like `Deployment`, `StatefulSet`, `krelay` will automatically select a pod it managed like `kubectl port-forward` does.
 After that `krelay` will tell the destination IP(i.e. the pod's IP) and the destination port to the agent by sending a special `Header` first,
 and then the data will be forwarded to the agent and sent to the target address.

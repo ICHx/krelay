@@ -97,6 +97,47 @@ loop:
 	return nil
 }
 
+func ensureServerJobPodIsRunning(ctx context.Context, cs kubernetes.Interface, namespace, jobName string) (*corev1.Pod, error) {
+	timeoutCtx, cancel := context.WithTimeout(ctx, time.Minute*5)
+	defer cancel()
+
+	labelSelector := fmt.Sprintf("job-name=%s", jobName)
+	w, err := cs.CoreV1().Pods(namespace).Watch(timeoutCtx, metav1.ListOptions{
+		LabelSelector: labelSelector,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("watch krelay-server pod by job: %w", err)
+	}
+	defer w.Stop()
+
+	var runningPod *corev1.Pod
+loop:
+	for ev := range w.ResultChan() {
+		switch ev.Type {
+		case watch.Deleted, watch.Error:
+			break loop
+		case watch.Modified, watch.Added:
+		default:
+			continue
+		}
+
+		podObj := ev.Object.(*corev1.Pod)
+		for _, status := range podObj.Status.ContainerStatuses {
+			// there is only one container in the pod
+			if status.State.Running != nil {
+				runningPod = podObj.DeepCopy()
+				break loop
+			}
+			slog.Debug("Pod is not running. Will retry.", slog.String("pod", podObj.Name))
+		}
+	}
+	if runningPod == nil {
+		return nil, fmt.Errorf("krelay-server pod for job %q is not running", jobName)
+	}
+
+	return runningPod, nil
+}
+
 func removeServerPod(cs kubernetes.Interface, namespace, podName string, timeout time.Duration) {
 	l := slog.With(slog.String("pod", podName))
 	l.Info("Removing krelay-server pod")
@@ -108,6 +149,22 @@ func removeServerPod(cs kubernetes.Interface, namespace, podName string, timeout
 	})
 	if err != nil && !k8serr.IsNotFound(err) {
 		l.Error("Fail to remove krelay-server pod", slogutil.Error(err))
+	}
+}
+
+func removeServerJob(cs kubernetes.Interface, namespace, jobName string, timeout time.Duration) {
+	l := slog.With(slog.String("job", jobName))
+	l.Info("Removing krelay-server job")
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	policy := metav1.DeletePropagationBackground
+	err := cs.BatchV1().Jobs(namespace).Delete(ctx, jobName, metav1.DeleteOptions{
+		GracePeriodSeconds: toPtr[int64](0),
+		PropagationPolicy:  &policy,
+	})
+	if err != nil && !k8serr.IsNotFound(err) {
+		l.Error("Fail to remove krelay-server job", slogutil.Error(err))
 	}
 }
 

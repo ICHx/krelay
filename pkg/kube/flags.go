@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/spf13/pflag"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/httpstream"
@@ -30,6 +31,8 @@ type Flags struct {
 	patch string
 	// patchFile is the file containing the MergePatch to be applied to the krelay-server pod.
 	patchFile string
+	// serverTTLAfterFinished is the TTL in seconds for cleaning up finished krelay-server jobs.
+	serverTTLAfterFinished int32
 }
 
 func NewFlags() *Flags {
@@ -47,6 +50,7 @@ func (f *Flags) AddFlags(flags *pflag.FlagSet) {
 	flags.StringVarP(&f.patch, "patch", "p", "", "The merge patch to be applied to the krelay-server pod.")
 	flags.StringVar(&f.patchFile, "patch-file", "", "A file containing a merge patch to be applied to the krelay-server pod.")
 	flags.StringVar(&f.serverImage, "server.image", "ghcr.io/knight42/krelay-server:v0.0.4", "The krelay-server image to use.")
+	flags.Int32Var(&f.serverTTLAfterFinished, "server.ttl-after-finished", 600, "TTL in seconds for deleting finished krelay-server job and pod. Set to 0 to disable.")
 }
 
 func (f *Flags) GetNamespace() (string, bool, error) {
@@ -149,6 +153,40 @@ func (f *Flags) buildServerPod() (*corev1.Pod, error) {
 	return patched, nil
 }
 
+func (f *Flags) buildServerJob() (*batchv1.Job, error) {
+	pod, err := f.buildServerPod()
+	if err != nil {
+		return nil, err
+	}
+
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:    pod.Namespace,
+			GenerateName: constants.ServerName + "-",
+			Labels:       pod.Labels,
+		},
+		Spec: batchv1.JobSpec{
+			BackoffLimit: toPtr[int32](0),
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels:      pod.Labels,
+					Annotations: pod.Annotations,
+				},
+				Spec: func() corev1.PodSpec {
+					spec := pod.Spec
+					spec.RestartPolicy = corev1.RestartPolicyNever
+					return spec
+				}(),
+			},
+		},
+	}
+	if f.serverTTLAfterFinished > 0 {
+		job.Spec.TTLSecondsAfterFinished = toPtr(f.serverTTLAfterFinished)
+	}
+
+	return job, nil
+}
+
 func (f *Flags) RunServerPod(ctx context.Context) (*ServerPod, error) {
 	restCfg, err := f.ToRESTConfig()
 	if err != nil {
@@ -159,23 +197,23 @@ func (f *Flags) RunServerPod(ctx context.Context) (*ServerPod, error) {
 		return nil, err
 	}
 
-	svrPod, err := f.buildServerPod()
+	svrJob, err := f.buildServerJob()
 	if err != nil {
 		return nil, err
 	}
 
-	l := slog.With(slog.String("namespace", svrPod.Namespace))
-	l.Info("Creating krelay-server")
-	createdPod, err := cs.CoreV1().Pods(svrPod.Namespace).Create(ctx, svrPod, metav1.CreateOptions{})
+	l := slog.With(slog.String("namespace", svrJob.Namespace))
+	l.Info("Creating krelay-server job")
+	createdJob, err := cs.BatchV1().Jobs(svrJob.Namespace).Create(ctx, svrJob, metav1.CreateOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("create krelay-server pod: %w", err)
+		return nil, fmt.Errorf("create krelay-server job: %w", err)
 	}
 
-	err = ensureServerPodIsRunning(ctx, cs, createdPod.Namespace, createdPod.Name)
+	createdPod, err := ensureServerJobPodIsRunning(ctx, cs, createdJob.Namespace, createdJob.Name)
 	if err != nil {
 		return nil, fmt.Errorf("ensure krelay-server is running: %w", err)
 	}
-	l.Info("krelay-server is running", slog.String("pod", createdPod.Name))
+	l.Info("krelay-server is running", slog.String("job", createdJob.Name), slog.String("pod", createdPod.Name))
 
 	restClient, err := rest.RESTClientFor(restCfg)
 	if err != nil {
@@ -184,7 +222,7 @@ func (f *Flags) RunServerPod(ctx context.Context) (*ServerPod, error) {
 
 	req := restClient.Post().
 		Resource("pods").
-		Namespace(svrPod.Namespace).Name(createdPod.Name).
+		Namespace(createdPod.Namespace).Name(createdPod.Name).
 		SubResource("portforward")
 
 	dialer, err := createDialer(restCfg, req.URL())
@@ -200,7 +238,8 @@ func (f *Flags) RunServerPod(ctx context.Context) (*ServerPod, error) {
 
 	ret := &ServerPod{
 		cs:         cs,
-		pod:        createdPod,
+		namespace:  createdJob.Namespace,
+		jobName:    createdJob.Name,
 		streamConn: streamConn,
 	}
 	return ret, nil
@@ -208,7 +247,8 @@ func (f *Flags) RunServerPod(ctx context.Context) (*ServerPod, error) {
 
 type ServerPod struct {
 	cs         kubernetes.Interface
-	pod        *corev1.Pod
+	namespace  string
+	jobName    string
 	streamConn httpstream.Connection
 }
 
@@ -218,6 +258,6 @@ func (p *ServerPod) StreamConn() httpstream.Connection {
 
 func (p *ServerPod) Close() error {
 	_ = p.streamConn.Close()
-	removeServerPod(p.cs, p.pod.Namespace, p.pod.Name, time.Minute)
+	go removeServerJob(p.cs, p.namespace, p.jobName, 30*time.Second)
 	return nil
 }

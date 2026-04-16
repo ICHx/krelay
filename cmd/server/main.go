@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -17,6 +18,7 @@ import (
 
 type options struct {
 	connectTimeout time.Duration
+	idleTimeout    time.Duration
 }
 
 func (o *options) run(ctx context.Context) error {
@@ -26,11 +28,58 @@ func (o *options) run(ctx context.Context) error {
 	}
 	defer tcpListener.Close()
 
+	tcpLis, ok := tcpListener.(*net.TCPListener)
+	if !ok {
+		return errors.New("unexpected listener type")
+	}
+
 	dialer := net.Dialer{Timeout: o.connectTimeout}
+
+	lastActiveAt := time.Now()
+	activeConns := 0
+	var mu sync.Mutex
+	touch := func() {
+		mu.Lock()
+		lastActiveAt = time.Now()
+		mu.Unlock()
+	}
+	incConn := func() {
+		mu.Lock()
+		activeConns++
+		lastActiveAt = time.Now()
+		mu.Unlock()
+	}
+	decConn := func() {
+		mu.Lock()
+		activeConns--
+		lastActiveAt = time.Now()
+		mu.Unlock()
+	}
+	shouldExitByIdle := func() bool {
+		if o.idleTimeout <= 0 {
+			return false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return activeConns == 0 && time.Since(lastActiveAt) >= o.idleTimeout
+	}
+
 	slog.Info("Accepting connections")
 	for {
-		c, err := tcpListener.Accept()
+		if o.idleTimeout > 0 {
+			_ = tcpLis.SetDeadline(time.Now().Add(time.Second))
+		}
+
+		c, err := tcpLis.AcceptTCP()
 		if err != nil {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				if shouldExitByIdle() {
+					slog.Info("Shutting down due to idle timeout", slog.Duration("idleTimeout", o.idleTimeout))
+					return nil
+				}
+				continue
+			}
 			var tmpErr interface {
 				Temporary() bool
 			}
@@ -40,7 +89,12 @@ func (o *options) run(ctx context.Context) error {
 			slog.Error("Fail to accept connection", slogutil.Error(err))
 			return err
 		}
-		go handleConn(ctx, c.(*net.TCPConn), &dialer)
+		touch()
+		incConn()
+		go func(conn *net.TCPConn) {
+			defer decConn()
+			handleConn(ctx, conn, &dialer)
+		}(c)
 	}
 }
 
@@ -144,6 +198,7 @@ func main() {
 	}
 	flags := c.Flags()
 	flags.DurationVar(&o.connectTimeout, "connect-timeout", time.Second*10, "Timeout for connecting to upstream")
+	flags.DurationVar(&o.idleTimeout, "idle-timeout", time.Minute*5, "Exit when no client connections are active for this duration. Set to 0 to disable.")
 	flags.IntP("v", "v", 0, "bogus flag to keep backward compatibility. This flag will be removed in the future.")
 	_ = c.Execute()
 }
